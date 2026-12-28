@@ -2403,3 +2403,67 @@ def test_responses_parallel_tool_calls_false_limits_grammar_to_one_call():
     assert grammar is not None
     assert _is_grammar_accept_string(grammar, call)
     assert not _is_grammar_accept_string(grammar, call * 2)
+
+
+def test_inkling_required_accepts_only_offered_tool_call(sample_tools):
+    tag = get_model_structural_tag(
+        model="inkling",
+        tools=sample_tools,
+        tool_choice="required",
+        reasoning=False,
+    )
+    grammar = Grammar.from_structural_tag(tag)
+    call = (
+        "<|content_invoke_tool_json|>"
+        '{"name":"get_weather","args":{"city":"Paris"}}<|end_message|>'
+    )
+    sampling_end = (
+        "<|content_invoke_tool_json|>"
+        '{"name":"get_weather","args":{"city":"Paris"}}'
+        "<|content_model_end_sampling|>"
+    )
+    assert _is_grammar_accept_string(grammar, call)
+    assert _is_grammar_accept_string(grammar, sampling_end)
+    assert not _is_grammar_accept_string(
+        grammar, "<|content_text|>Sunny<|end_message|>"
+    )
+    assert not _is_grammar_accept_string(
+        grammar,
+        '<|content_invoke_tool_json|>{"name":"get_time","args":{}}<|end_message|>',
+    )
+
+
+def test_inkling_auto_accepts_text_or_tool_call(sample_tools_strict):
+    tag = get_model_structural_tag(
+        model="inkling",
+        tools=sample_tools_strict,
+        tool_choice="auto",
+        reasoning=False,
+    )
+    grammar = Grammar.from_structural_tag(tag)
+    assert _is_grammar_accept_string(grammar, "<|content_text|>Sunny<|end_message|>")
+    assert _is_grammar_accept_string(
+        grammar,
+        "<|content_invoke_tool_json|>"
+        '{"name":"get_weather","args":{"city":"Paris"}}<|end_message|>',
+    )
+
+
+def test_inkling_forced_rejects_text_block(sample_tools):
+    tag = get_model_structural_tag(
+        model="inkling",
+        tools=sample_tools,
+        tool_choice=ChatCompletionNamedToolChoiceParam(
+            function=ChatCompletionNamedFunction(name="get_weather")
+        ),
+        reasoning=False,
+    )
+    grammar = Grammar.from_structural_tag(tag)
+    assert _is_grammar_accept_string(
+        grammar,
+        "<|content_invoke_tool_json|>"
+        '{"name":"get_weather","args":{"city":"Paris"}}<|end_message|>',
+    )
+    assert not _is_grammar_accept_string(
+        grammar, "<|content_text|>Sunny<|end_message|>"
+    )

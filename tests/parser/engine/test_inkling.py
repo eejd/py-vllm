@@ -705,6 +705,7 @@ class TestRegisteredAdapters:
         assert reasoning_cls._parser_engine_cls is InklingParser
         assert tool_cls._parser_engine_cls is InklingParser
         assert tool_cls.supports_required_and_named is False
+        assert tool_cls.structural_tag_model == "inkling"
 
     def test_adapter_round_trip(self, mock_tokenizer, mock_request):
         from vllm.tool_parsers import ToolParserManager
