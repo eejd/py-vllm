@@ -1314,6 +1314,56 @@ class TestInkling2:
             MSG_MODEL + _tool_block("f", "{}"),
         )
 
+    def test_forced_call_accepts_its_tool_name_in_the_message_header(self, parser):
+        tools = [_function_tool("f"), _function_tool("g")]
+        assert self._accepts(
+            self._tool_matcher(parser, tools),
+            f"{MSG_MODEL}{THINK_START}plan{END_MESSAGE}{MSG_MODEL}g"
+            + _tool_block("g", "{}"),
+        )
+        assert not self._accepts(
+            self._tool_matcher(parser, tools),
+            f"{MSG_MODEL}f" + _tool_block("g", "{}"),
+        )
+
+    @pytest.mark.parametrize(
+        ("schema", "args"),
+        [
+            (
+                {
+                    "type": "object",
+                    "properties": {
+                        "a": {"type": "string"},
+                        "b": {"$ref": "#/properties/a"},
+                    },
+                    "required": ["a", "b"],
+                },
+                '{"a":"x","b":"y"}',
+            ),
+            (
+                {"type": "object", "properties": {"child": {"$ref": "#"}}},
+                '{"child":{}}',
+            ),
+            (
+                {
+                    "type": "object",
+                    "properties": {"a": {"$ref": "#/$defs/s"}},
+                    "required": ["a"],
+                    "$defs": {"s": {"type": "string"}},
+                },
+                '{"a":"x"}',
+            ),
+        ],
+    )
+    def test_forced_call_resolves_refs_against_the_parameter_schema(
+        self, parser, schema, args
+    ):
+        tool = _function_tool("f")
+        tool.function.parameters = schema
+        assert self._accepts(
+            self._tool_matcher(parser, [tool]), MSG_MODEL + _tool_block("f", args)
+        )
+
     def test_named_tool_choice_must_name_a_tool(self, parser):
         request = self._tool_request([_function_tool("f")])
         request.tool_choice = ToolChoiceFunction(name="h", type="function")

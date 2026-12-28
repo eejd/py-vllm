@@ -33,8 +33,10 @@ from openai.types.responses import ToolChoiceCustom, ToolChoiceFunction
 from xgrammar import StructuralTag
 from xgrammar.structural_tag import (
     AnyTextFormat,
+    ConstStringFormat,
     Format,
     JSONSchemaFormat,
+    OptionalFormat,
     OrFormat,
     PlusFormat,
     SequenceFormat,
@@ -466,28 +468,25 @@ class InklingParser(ParserEngine):
         return calls
 
     def _tool_call_format(self, name: str, parameters: dict[str, Any] | bool) -> Format:
-        """One call to `name` in the Inkling tool-call JSON wrapper: the name is
-        fixed and `args` must match the tool's parameter schema."""
-        root: dict[str, Any] = {}
-        if isinstance(parameters, dict):
-            # Hoist schema tables so that their `$ref`s resolve at the root.
-            parameters = dict(parameters)
-            for key in ("$defs", "definitions"):
-                if key in parameters:
-                    root[key] = parameters.pop(key)
-        wrapper = {
-            **root,
-            "type": "object",
-            "properties": {"name": {"const": name}, "args": parameters},
-            "required": ["name", "args"],
-        }
+        """One call to `name` in the Inkling tool-call JSON wrapper. The wrapper
+        is written as constants, in the chat template's compact spelling, so the
+        parameter schema stays the root that its `$ref`s resolve against. The
+        model also writes the tool name in the message header, so allow that."""
         vocab = self.vocab
+        head = f'{{"name":{json.dumps(name, ensure_ascii=False)},"args":'
         return SequenceFormat(
             elements=[
                 TokenFormat(token=vocab[MESSAGE_MODEL]),
+                OptionalFormat(content=ConstStringFormat(value=name)),
                 TagFormat(
                     begin=TokenFormat(token=vocab[CONTENT_INVOKE_TOOL_JSON]),
-                    content=JSONSchemaFormat(json_schema=wrapper),
+                    content=SequenceFormat(
+                        elements=[
+                            ConstStringFormat(value=head),
+                            JSONSchemaFormat(json_schema=parameters),
+                            ConstStringFormat(value="}"),
+                        ]
+                    ),
                     end=TokenFormat(token=vocab[END_MESSAGE]),
                 ),
             ]
