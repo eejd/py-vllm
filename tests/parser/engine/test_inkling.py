@@ -14,6 +14,7 @@ import json
 
 import pytest
 import xgrammar
+from openai.types.responses import ToolChoiceFunction
 
 from tests.parser.engine.conftest import make_mock_tokenizer
 from tests.parser.engine.streaming_helpers import (
@@ -26,6 +27,7 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionToolsParam,
     FunctionDefinition,
 )
+from vllm.exceptions import VLLMValidationError
 from vllm.parser.abstract_parser import DelegatingParser
 from vllm.parser.engine.events import EventType
 from vllm.parser.engine.parser_engine_config import ParserState
@@ -727,7 +729,7 @@ class TestDelegatingTwoPass:
     The bug is specific to the *tools-enabled* plain-text/reasoning path, so the
     content-only cases (which emit no tool call and would still pass in a
     no-tools mode) offer a real function tool on both the request and the
-    parser, keeping `tool_choice="auto"`.
+    parser, keeping the `auto` tool_choice that `mock_request` sets.
     """
 
     GEN_PROMPT = [_TML_VOCAB[MSG_MODEL]]
@@ -1232,9 +1234,14 @@ class TestInkling2:
 
     @classmethod
     def _json_grammar_matcher(cls, parser, **request_kwargs):
-        """Adjust a JSON-schema request and compile its grammar over a
-        one-token-per-character vocab that holds the Inkling markers."""
-        request = parser.adjust_request(cls._json_request(**request_kwargs))
+        """Adjust a JSON-schema request and compile its grammar."""
+        return cls._grammar_matcher(parser, cls._json_request(**request_kwargs))
+
+    @classmethod
+    def _grammar_matcher(cls, parser, request):
+        """Adjust `request` and compile its grammar over a one-token-per-character
+        vocab that holds the Inkling markers."""
+        request = parser.adjust_request(request)
         assert request.response_format is None
         assert request.resolve_reasoning_ended(None, cls.PROMPT) is True
         validate_xgrammar_grammar(
@@ -1258,6 +1265,153 @@ class TestInkling2:
         token_ids = [tid for tid, _ in _tokenize(output + END_SAMPLING)]
         return all(matcher.accept_token(tid) for tid in token_ids) and (
             matcher.is_terminated()
+        )
+
+    @staticmethod
+    def _tool_request(tools, tool_choice="required", **kwargs):
+        return ChatCompletionRequest(
+            model="inkling2",
+            messages=[{"role": "user", "content": "q"}],
+            tools=[tool.model_dump() for tool in tools],
+            tool_choice=tool_choice,
+            **kwargs,
+        )
+
+    @classmethod
+    def _tool_matcher(cls, parser, tools, tool_choice="required", **kwargs):
+        return cls._grammar_matcher(
+            parser, cls._tool_request(tools, tool_choice=tool_choice, **kwargs)
+        )
+
+    def test_required_tool_choice_frames_tool_calls(self, parser):
+        tools = [_function_tool("f"), _function_tool("g")]
+        assert self._accepts(
+            self._tool_matcher(parser, tools),
+            f"{MSG_MODEL}{THINK_START}plan{END_MESSAGE}"
+            + MSG_MODEL
+            + _tool_block("f", "{}")
+            + MSG_MODEL
+            + _tool_block("g", "{}"),
+        )
+
+    def test_required_tool_choice_rejects_text_and_empty_answers(self, parser):
+        tools = [_function_tool("f")]
+        assert not self._accepts(self._tool_matcher(parser, tools), "")
+        assert not self._accepts(
+            self._tool_matcher(parser, tools),
+            f"{MSG_MODEL}{TEXT_START}Hi.{END_MESSAGE}",
+        )
+
+    def test_named_tool_choice_allows_only_that_tool(self, parser):
+        tools = [_function_tool("f"), _function_tool("g")]
+        named = {"type": "function", "function": {"name": "g"}}
+        assert self._accepts(
+            self._tool_matcher(parser, tools, tool_choice=named),
+            MSG_MODEL + _tool_block("g", "{}"),
+        )
+        assert not self._accepts(
+            self._tool_matcher(parser, tools, tool_choice=named),
+            MSG_MODEL + _tool_block("f", "{}"),
+        )
+
+    def test_forced_call_accepts_its_tool_name_in_the_message_header(self, parser):
+        tools = [_function_tool("f"), _function_tool("g")]
+        assert self._accepts(
+            self._tool_matcher(parser, tools),
+            f"{MSG_MODEL}{THINK_START}plan{END_MESSAGE}{MSG_MODEL}g"
+            + _tool_block("g", "{}"),
+        )
+        assert not self._accepts(
+            self._tool_matcher(parser, tools),
+            f"{MSG_MODEL}f" + _tool_block("g", "{}"),
+        )
+
+    @pytest.mark.parametrize(
+        ("schema", "args"),
+        [
+            (
+                {
+                    "type": "object",
+                    "properties": {
+                        "a": {"type": "string"},
+                        "b": {"$ref": "#/properties/a"},
+                    },
+                    "required": ["a", "b"],
+                },
+                '{"a":"x","b":"y"}',
+            ),
+            (
+                {"type": "object", "properties": {"child": {"$ref": "#"}}},
+                '{"child":{}}',
+            ),
+            (
+                {
+                    "type": "object",
+                    "properties": {"a": {"$ref": "#/$defs/s"}},
+                    "required": ["a"],
+                    "$defs": {"s": {"type": "string"}},
+                },
+                '{"a":"x"}',
+            ),
+        ],
+    )
+    def test_forced_call_resolves_refs_against_the_parameter_schema(
+        self, parser, schema, args
+    ):
+        tool = _function_tool("f")
+        tool.function.parameters = schema
+        assert self._accepts(
+            self._tool_matcher(parser, [tool]), MSG_MODEL + _tool_block("f", args)
+        )
+
+    def test_named_tool_choice_must_name_a_tool(self, parser):
+        request = self._tool_request([_function_tool("f")])
+        request.tool_choice = ToolChoiceFunction(name="h", type="function")
+        with pytest.raises(VLLMValidationError, match="not a tool"):
+            parser.adjust_request(request)
+
+    def test_parallel_tool_calls_false_allows_one_call(self, parser):
+        tools = [_function_tool("f"), _function_tool("g")]
+        one = MSG_MODEL + _tool_block("f", "{}")
+        assert self._accepts(
+            self._tool_matcher(parser, tools, parallel_tool_calls=False), one
+        )
+        assert not self._accepts(
+            self._tool_matcher(parser, tools, parallel_tool_calls=False),
+            one + MSG_MODEL + _tool_block("g", "{}"),
+        )
+
+    def test_auto_tool_choice_leaves_output_unconstrained(self, parser):
+        request = parser.adjust_request(
+            self._tool_request([_function_tool("f")], tool_choice="auto")
+        )
+        assert request.structured_outputs is None
+
+    def test_json_response_format_with_forced_tool_choice_raises(self, parser):
+        request = self._json_request(tools=[_function_tool("f")])
+        request.tool_choice = "required"
+        with pytest.raises(VLLMValidationError, match="cannot enforce"):
+            parser.adjust_request(request)
+
+    def test_tool_parameters_with_defs_compile(self, parser):
+        tool = ChatCompletionToolsParam(
+            function=FunctionDefinition(
+                name="f",
+                parameters={
+                    "type": "object",
+                    "$defs": {"n": {"type": "integer"}},
+                    "properties": {"x": {"$ref": "#/$defs/n"}},
+                    "required": ["x"],
+                },
+            ),
+        )
+        assert self._accepts(
+            self._tool_matcher(parser, [tool]),
+            MSG_MODEL + _tool_block("f", '{"x":3}'),
+        )
+        assert not self._accepts(
+            self._tool_matcher(parser, [tool]),
+            MSG_MODEL + _tool_block("f", '{"x":"s"}'),
         )
 
     def test_json_response_format_frames_final_text(self, parser):
