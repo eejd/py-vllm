@@ -27,19 +27,29 @@ from __future__ import annotations
 import functools
 import json
 from collections.abc import Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
+from openai.types.responses import ToolChoiceCustom, ToolChoiceFunction
 from xgrammar import StructuralTag
 from xgrammar.structural_tag import (
     AnyTextFormat,
     Format,
+    JSONSchemaFormat,
+    OrFormat,
+    PlusFormat,
     SequenceFormat,
     StarFormat,
+    TagFormat,
     TokenFormat,
 )
 
 from vllm.entrypoints.generate.base.protocol import ExtractedToolCallInformation
-from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+from vllm.entrypoints.openai.chat_completion.protocol import (
+    ChatCompletionNamedToolChoiceParam,
+    ChatCompletionRequest,
+    ChatCompletionToolsParam,
+)
+from vllm.exceptions import VLLMValidationError
 from vllm.parser.abstract_parser import structured_outputs_to_format
 from vllm.parser.engine.events import EventType
 from vllm.parser.engine.parser_engine import ParserEngine
@@ -70,6 +80,8 @@ from vllm.renderers.inkling_encoding import (
     continuation_prefix,
 )
 from vllm.sampling_params import StructuredOutputsParams
+from vllm.tool_parsers.structural_tag_registry import get_function_parameters
+from vllm.tool_parsers.utils import require_function_tools
 from vllm.v1.token_buffer import rfind_tokens
 
 if TYPE_CHECKING:
@@ -100,6 +112,14 @@ INKLING_CONTROL_TOKENS = (
     AUDIO_END,
     *INKLING_SPECIAL_TOKENS,
 )
+
+
+def _forces_tool_call(tool_choice: object) -> bool:
+    """Whether a tool choice requires the answer to be a tool call."""
+    return tool_choice == "required" or isinstance(
+        tool_choice,
+        (ChatCompletionNamedToolChoiceParam, ToolChoiceFunction, ToolChoiceCustom),
+    )
 
 
 def _inkling_arg_converter(raw_args: str, partial: bool) -> str:
@@ -335,24 +355,33 @@ class InklingParser(ParserEngine):
     def adjust_request(
         self, request: ChatCompletionRequest | ResponsesRequest
     ) -> ChatCompletionRequest | ResponsesRequest:
-        """Frame an Inkling2 JSON response format with the block grammar.
+        """Frame an Inkling2 response with a grammar when the request asks for one.
 
-        As in the reference, any number of free thinking blocks precede the
-        final text block, whose payload alone must match the JSON constraint;
-        the API then returns that payload as the content.
+        A JSON response format frames the final text block: any number of
+        thinking blocks may precede it, and its payload alone must match the
+        schema; the API then returns that payload as the content. A required
+        or named tool choice frames the answer as calls to the allowed tools,
+        after any thinking blocks. Under `auto` the output stays unconstrained.
         """
         request = super().adjust_request(request)
         if not self._is_inkling2:
             return request
         structured_outputs = request.extract_structured_outputs()
-        if structured_outputs is None or (
-            structured_outputs.json is None and not structured_outputs.json_object
-        ):
+        json_requested = structured_outputs is not None and (
+            structured_outputs.json is not None or bool(structured_outputs.json_object)
+        )
+        if structured_outputs is not None and not json_requested:
+            # A caller's own regex, choice, or grammar constraint stays in charge.
             return request
-        if request.tools and request.tool_choice not in ("auto", "none", None):
-            # TODO: constrain required and named tool choices to tool calls.
+        forces_call = _forces_tool_call(request.tool_choice)
+        if json_requested and forces_call:
+            raise VLLMValidationError(
+                "Inkling cannot enforce a JSON response_format together with a "
+                "required or named tool_choice; use one of them.",
+                parameter="tool_choice",
+            )
+        if not json_requested and not forces_call:
             return request
-        json_format = structured_outputs_to_format(structured_outputs)
 
         vocab = self.vocab
         model, text, thinking, end = (
@@ -366,26 +395,38 @@ class InklingParser(ParserEngine):
             prefix = continuation_prefix(request.messages[-1])
         if prefix:
             raise ValueError(
-                "Inkling JSON response formats cannot continue a nonempty "
+                "Inkling structured outputs cannot continue a nonempty "
                 "assistant message."
             )
+        excludes = [token for token in INKLING_CONTROL_TOKENS if token in vocab]
+        thinking_block = SequenceFormat(
+            elements=[model, thinking, AnyTextFormat(excludes=excludes), end]
+        )
         output_format: Format
-        if prefix is None:
-            excludes = [token for token in INKLING_CONTROL_TOKENS if token in vocab]
-            thinking_block = SequenceFormat(
-                elements=[model, thinking, AnyTextFormat(excludes=excludes), end]
-            )
-            output_format = SequenceFormat(
-                elements=[
-                    StarFormat(content=thinking_block),
-                    model,
-                    text,
-                    json_format,
-                    end,
-                ]
-            )
+        if json_requested:
+            json_format = structured_outputs_to_format(structured_outputs)
+            if prefix is None:
+                output_format = SequenceFormat(
+                    elements=[
+                        StarFormat(content=thinking_block),
+                        model,
+                        text,
+                        json_format,
+                        end,
+                    ]
+                )
+            else:
+                output_format = SequenceFormat(elements=[json_format, end])
         else:
-            output_format = SequenceFormat(elements=[json_format, end])
+            calls = self._forced_tool_calls(request)
+            call_format: Format = (
+                calls[0] if len(calls) == 1 else OrFormat(elements=calls)
+            )
+            if request.parallel_tool_calls is not False:
+                call_format = PlusFormat(content=call_format)
+            output_format = SequenceFormat(
+                elements=[StarFormat(content=thinking_block), call_format]
+            )
         tag = StructuralTag(format=output_format)
         grammar = StructuredOutputsParams(structural_tag=json.dumps(tag.model_dump()))
         if isinstance(request, ChatCompletionRequest):
@@ -395,6 +436,62 @@ class InklingParser(ParserEngine):
             request._parser_structured_outputs = grammar
         request._grammar_from_parser = True
         return request
+
+    def _forced_tool_calls(
+        self, request: ChatCompletionRequest | ResponsesRequest
+    ) -> list[Format]:
+        """One call format per tool that the tool choice allows."""
+        tool_choice = request.tool_choice
+        name: str | None = None
+        if isinstance(tool_choice, ChatCompletionNamedToolChoiceParam):
+            name = tool_choice.function.name
+        elif isinstance(tool_choice, (ToolChoiceFunction, ToolChoiceCustom)):
+            name = tool_choice.name
+        calls: list[Format] = []
+        for tool in require_function_tools(request.tools or []):
+            function = (
+                tool.function if isinstance(tool, ChatCompletionToolsParam) else tool
+            )
+            if name is None or function.name == name:
+                calls.append(
+                    self._tool_call_format(
+                        function.name, get_function_parameters(function)
+                    )
+                )
+        if not calls:
+            raise VLLMValidationError(
+                f"tool_choice names {name!r}, which is not a tool in this request.",
+                parameter="tool_choice",
+            )
+        return calls
+
+    def _tool_call_format(self, name: str, parameters: dict[str, Any] | bool) -> Format:
+        """One call to `name` in the Inkling tool-call JSON wrapper: the name is
+        fixed and `args` must match the tool's parameter schema."""
+        root: dict[str, Any] = {}
+        if isinstance(parameters, dict):
+            # Hoist schema tables so that their `$ref`s resolve at the root.
+            parameters = dict(parameters)
+            for key in ("$defs", "definitions"):
+                if key in parameters:
+                    root[key] = parameters.pop(key)
+        wrapper = {
+            **root,
+            "type": "object",
+            "properties": {"name": {"const": name}, "args": parameters},
+            "required": ["name", "args"],
+        }
+        vocab = self.vocab
+        return SequenceFormat(
+            elements=[
+                TokenFormat(token=vocab[MESSAGE_MODEL]),
+                TagFormat(
+                    begin=TokenFormat(token=vocab[CONTENT_INVOKE_TOOL_JSON]),
+                    content=JSONSchemaFormat(json_schema=wrapper),
+                    end=TokenFormat(token=vocab[END_MESSAGE]),
+                ),
+            ]
+        )
 
     def adjust_initial_state_from_prompt(self, prompt_token_ids: Sequence[int]) -> None:
         """Seed the initial parsing state from the prompt tail.

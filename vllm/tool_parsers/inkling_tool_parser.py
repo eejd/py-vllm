@@ -5,12 +5,8 @@ from vllm.parser.engine.registered_adapters import InklingParserToolAdapter
 
 
 class InklingEngineToolParser(InklingParserToolAdapter):  # type: ignore[valid-type, misc]
-    # The structural tag is registered in structural_tag_registry.py. Without
-    # it, named and required tool choice fall back to "auto".
-    #
-    # supports_required_and_named stays explicit. When
-    # VLLM_ENFORCE_STRICT_TOOL_CALLING is off, __init_subclass__ does not force it
-    # and get_structural_tag returns None, so the base default (True) would route
-    # required and named choice through the JSON-list parser.
-    structural_tag_model = "inkling"
+    # Required and named tool choices are enforced by the grammar that
+    # InklingParser.adjust_request builds for Inkling2, so the output is a
+    # tool call that this parser reads natively. No structural tag is used.
+    structural_tag_model = None
     supports_required_and_named = False
